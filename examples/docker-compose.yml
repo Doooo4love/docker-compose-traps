@@ -1,0 +1,134 @@
+# A deliberately trap-laden stack. Almost every line here
+# is something that has shipped to a real server at least
+# once. Do not deploy this.
+version: "3.8"
+
+x-defaults: &defaults
+  restart: unless-stopped
+  environment:
+    LOG_LEVEL: info
+    FEATURE_FLAG: "on"
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+
+networks:
+  backend:
+
+services:
+  web:
+    <<: *defaults
+    build:
+      context: .
+      args:
+        NPM_TOKEN: ${NPM_TOKEN}
+    image: myapp:latest
+    container_name: myapp-web
+    user: root
+    command: sh -c "python app.py --port 80"
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      API_KEY: sk-live-0123456789abcdef
+      SESSION_SECRET: ${SESSION_SECRET:-changeme}
+      JWT_TOKEN: ${JWT_TOKEN}
+      DEBUG: yes
+      NODE_TLS_REJECT_UNAUTHORIZED: "0"
+    ports:
+      - "0.0.0.0:8080:80"
+      - "10000-10200:10000-10200"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc:/host-etc
+    depends_on:
+      - db
+    links:
+      - cache
+    restart: on-failure
+    pull_policy: always
+    mem_limit: 512m
+    deploy:
+      placement:
+        constraints:
+          - node.role == manager
+    stdin_open: true
+    tty: true
+    logging:
+      driver: none
+    networks:
+      backend:
+        ipv4_address: 172.28.0.10
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    stop_grace_period: 2s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  cache:
+    image: redis
+    ports:
+      - "6379:6379"
+    restart: no
+
+  worker:
+    image: myapp:2.4.1
+    privileged: true
+    network_mode: host
+    pid: host
+    devices:
+      - /dev:/dev
+    command: ["worker", "--insecure"]
+    ports:
+      - "8080:9000"
+    depends_on:
+      cache:
+        condition: service_healthy
+
+  legacy_app:
+    extends: web
+    image: legacy:1.0
+    expose:
+      - "9000"
+    volumes_from:
+      - db
+    restart: always
+    read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  proxy:
+    image: nginx:1.27-alpine
+    network_mode: "service:web"
+    ports:
+      - "8081:80"
+      - 22:22
+    sysctls:
+      - net.ipv4.ip_forward=1
+    healthcheck:
+      test: ["NONE"]
+    read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  db-data:
